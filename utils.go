@@ -16,14 +16,15 @@ import (
 	"syscall"
 )
 
-func copyFile(source, dest string) error {
-	srcFile, err := os.Open(source)
+// copyFile copies source to dest and sets dest's permissions to perm.
+func copyFile(source, dest string, perm os.FileMode) error {
+	srcFile, err := os.Open(source) //nolint:gosec // source is the binary we just built
 	if err != nil {
 		return err
 	}
 	defer srcFile.Close()
 
-	destFile, err := os.Create(dest) // creates if file doesn't exist
+	destFile, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm) //nolint:gosec // dest is the user-chosen output path
 	if err != nil {
 		return err
 	}
@@ -34,7 +35,27 @@ func copyFile(source, dest string) error {
 		return err
 	}
 
+	// OpenFile only applies perm to new files; also fix an existing file so it
+	// is never left group/world-writable.
+	if err = destFile.Chmod(perm); err != nil {
+		return err
+	}
+
 	return destFile.Sync()
+}
+
+// shellQuote quotes s for a POSIX shell so it is passed as a single literal word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellJoin quotes each argument and joins them into one shell command line.
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
 }
 
 func isRoot() bool {
@@ -55,11 +76,8 @@ func openDefaultBrowser(defaultUser, url string) (err error) {
 }
 
 func commandExists(command string) bool {
-	cmd := exec.Command("/bin/sh", "-c", "command -v "+command)
-	if err := cmd.Run(); err != nil {
-		return false
-	}
-	return true
+	_, err := exec.LookPath(command)
+	return err == nil
 }
 
 func fileExists(filename string) bool {

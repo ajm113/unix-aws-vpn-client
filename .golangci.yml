@@ -8,3 +8,8 @@ linters:
     - gosec # security: command injection, file inclusion, weak perms, etc.
     - bodyclose # unclosed HTTP response bodies
     - noctx # HTTP requests without a context/timeout
+  exclusions:
+    rules:
+      # Tests deliberately use temp files, loose permissions and subprocesses.
+      - path: _test\.go
+        linters: [gosec, noctx]
