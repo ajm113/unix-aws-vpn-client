@@ -19,11 +19,20 @@ type (
 		Addr string
 	}
 
+	dns struct {
+		// Disabled skips applying DNS servers pushed by the VPN.
+		Disabled bool
+		// Domains to send to the VPN's DNS servers, systemd-resolved style
+		// (e.g. "~example.com"). Defaults to "~." (all queries).
+		Domains []string
+	}
+
 	config struct {
 		Debug   bool
 		Browser bool
 		Vpn     vpn
 		Server  server
+		Dns     dns
 	}
 )
 
