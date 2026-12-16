@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -41,7 +42,7 @@ func serveAction(c *cli.Context) error {
 	tmpOpenVPNConfigDir := c.String("configTmpDir")
 	awsClientConfigFilename, err := searchConfigFilename()
 
-	if errors.Is(os.ErrNotExist, err) {
+	if errors.Is(err, os.ErrNotExist) {
 		log.Fatal().Msg("failed loading " + appName + " config from working directory and user config folder! " + errorSuffix)
 	} else if err != nil {
 		log.Fatal().Err(err).Msg("unexpected error loading " + appName + " config! " + errorSuffix)
@@ -88,12 +89,12 @@ func serveAction(c *cli.Context) error {
 	log.Info().Msgf("Starting HTTP server at: %s", handle.Config.Server.Addr)
 	go startSAMLServer(handle)
 
-	startOpenVPNConnection(handle)
+	startOpenVPNConnection(c.Context, handle)
 
 	return nil
 }
 
-func startOpenVPNConnection(handle *serveHandle) {
+func startOpenVPNConnection(ctx context.Context, handle *serveHandle) {
 	connectionHostnameToken, err := generateRandomToken(12)
 
 	if err != nil {
@@ -123,7 +124,8 @@ func startOpenVPNConnection(handle *serveHandle) {
 		Str("remote", handle.ServiceIPv4).
 		Msg("Fetching redirect URL from service...")
 
-	command := exec.Command(
+	// The openvpn binary path comes from the user's own config file.
+	command := exec.CommandContext(ctx, //nolint:gosec // running the configured openvpn binary is the point
 		handle.Config.Vpn.OpenVPN,
 		"--verb", "3",
 		"--config", handle.OpenVPNConnectionConfig.Filename,
@@ -191,7 +193,7 @@ func startOpenVPNConnection(handle *serveHandle) {
 		log.Fatal().Err(err).Msg("Failed saving auth config for OpenVPN tunnel! " + errorSuffix)
 	}
 
-	baseCommand := exec.Command(
+	baseCommand := exec.CommandContext(ctx, //nolint:gosec // running the configured openvpn binary is the point
 		handle.Config.Vpn.OpenVPN,
 		"--verb", "3",
 		"--config", handle.OpenVPNConnectionConfig.Filename,
@@ -212,7 +214,9 @@ func startOpenVPNConnection(handle *serveHandle) {
 		log.Debug().Str("command", baseCommand.String()).Msg("Executing OpenVPN tunnel.")
 
 		err = baseCommand.Start()
-		baseCommand.Wait()
+		if err == nil {
+			err = baseCommand.Wait()
+		}
 	} else {
 
 		// Quote every argument: the line is run by a shell (as root via sudo),
@@ -220,7 +224,9 @@ func startOpenVPNConnection(handle *serveHandle) {
 		// shell syntax. baseCommand.String() does no quoting at all.
 		args := append(handle.Config.Vpn.ShellArgs, handle.Config.Vpn.Sudo+" "+shellJoin(baseCommand.Args))
 
-		shellCommand := exec.Command(
+		// Shell, ShellArgs and Sudo come from the user's own config file; the
+		// OpenVPN arguments are quoted above.
+		shellCommand := exec.CommandContext(ctx, //nolint:gosec // running the configured shell is the point
 			handle.Config.Vpn.Shell,
 			args...,
 		)
@@ -233,8 +239,9 @@ func startOpenVPNConnection(handle *serveHandle) {
 		log.Debug().Str("command", shellCommand.String()).Msg("Executing OpenVPN tunnel in shell.")
 
 		err = shellCommand.Start()
-
-		shellCommand.Wait()
+		if err == nil {
+			err = shellCommand.Wait()
+		}
 	}
 
 	// This auth file holds the SAML response; don't leave it in the temp dir.
@@ -243,7 +250,7 @@ func startOpenVPNConnection(handle *serveHandle) {
 	}
 
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed starting OpenVPN tunnel! " + errorSuffix)
+		log.Fatal().Err(err).Msg("OpenVPN tunnel failed to start or exited with an error! " + errorSuffix)
 	}
 }
 
@@ -279,7 +286,9 @@ func writeEmbededHtmlFile(file embed.FS, filePath string, w http.ResponseWriter)
 		return
 	}
 
-	w.Write(content)
+	if _, err := w.Write(content); err != nil {
+		log.Debug().Err(err).Msg("failed writing HTML response")
+	}
 }
 
 func SAMLServer(handle *serveHandle) func(http.ResponseWriter, *http.Request) {

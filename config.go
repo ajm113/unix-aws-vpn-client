@@ -28,7 +28,7 @@ type (
 )
 
 func loadConfig(filename string) (c *config, err error) {
-	fileBytes, err := os.ReadFile(filename)
+	fileBytes, err := os.ReadFile(filename) //nolint:gosec // the user's own config file
 
 	if err != nil {
 		return

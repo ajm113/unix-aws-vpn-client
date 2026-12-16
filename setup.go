@@ -50,6 +50,7 @@ var (
 // setupAction Compiles and builds patched version of openvpn and verify we have everything we need before doing so.
 // TODO: Download and patch and compile via Golang?
 func setupAction(c *cli.Context) error {
+	ctx := c.Context
 	patchFile := c.String("patch")
 	outputDir := c.String("out")
 	sourceDir := c.String("source")
@@ -93,14 +94,14 @@ func setupAction(c *cli.Context) error {
 		}
 		log.Info().Msgf("Building in %s (safe to delete afterwards)", tempDir)
 
-		err = downloadOpenVPN(tempDir)
+		err = downloadOpenVPN(ctx, tempDir)
 
 		if err != nil {
 			return fmt.Errorf("failed downloading OpenVPN: %w", err)
 		}
 
 		tarFilename := path.Join(tempDir, OpenVPNTarName)
-		err = extractTarFile(tarFilename, tempDir)
+		err = extractTarFile(ctx, tarFilename, tempDir)
 
 		if err != nil {
 			return fmt.Errorf("failed extracting OpenVPN")
@@ -110,13 +111,13 @@ func setupAction(c *cli.Context) error {
 	}
 
 	log.Info().Msgf("Applying patch %s...", sourceDir)
-	err := patchOpenVPN(sourceDir, patchFile)
+	err := patchOpenVPN(ctx, sourceDir, patchFile)
 	if err != nil {
 		return fmt.Errorf("failed patching OpenVPN source code")
 	}
 
 	log.Info().Msgf("Compiling OpenVPN...")
-	err = compileOpenVPN(sourceDir, outputDir)
+	err = compileOpenVPN(ctx, sourceDir, outputDir)
 	if err != nil {
 		return fmt.Errorf("failed compiling OpenVPN")
 	}
@@ -126,10 +127,10 @@ func setupAction(c *cli.Context) error {
 
 // downloadOpenVPN downloads the OpenVPN source tarball into dir and checks it
 // against OpenVPNSourceSHA256. The file is only kept if the hash matches.
-func downloadOpenVPN(dir string) error {
+func downloadOpenVPN(ctx context.Context, dir string) error {
 	log.Debug().Str("url", OpenVPNSource).Str("dir", dir).Msg("Downloading OpenVPN...")
 
-	ctx, cancel := context.WithTimeout(context.Background(), openVPNDownloadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, openVPNDownloadTimeout)
 	defer cancel()
 
 	err := downloadVerified(ctx, OpenVPNSource, path.Join(dir, OpenVPNTarName), OpenVPNSourceSHA256)
@@ -189,9 +190,9 @@ func downloadVerified(ctx context.Context, url, dest, wantSHA256 string) error {
 	return nil
 }
 
-func extractTarFile(filename, dir string) error {
+func extractTarFile(ctx context.Context, filename, dir string) error {
 	log.Debug().Str("filename", filename).Str("dir", dir).Msg("Extracting tar...")
-	out, err := exec.Command("tar", "-xvf", filename, "-C", dir).CombinedOutput()
+	out, err := exec.CommandContext(ctx, "tar", "-xvf", filename, "-C", dir).CombinedOutput() //nolint:gosec // fixed binary, no shell; paths are our own temp dir
 
 	if err != nil {
 		log.Error().Err(err).Bytes("out", out).Msg("Failed extracting OpenVPN " + errorSuffix)
@@ -201,7 +202,7 @@ func extractTarFile(filename, dir string) error {
 	return nil
 }
 
-func patchOpenVPN(source, patchFilename string) error {
+func patchOpenVPN(ctx context.Context, source, patchFilename string) error {
 	// patch resolves -i relative to -d, so the patch path must be absolute.
 	patchFilename, err := filepath.Abs(patchFilename)
 	if err != nil {
@@ -211,7 +212,7 @@ func patchOpenVPN(source, patchFilename string) error {
 	log.Debug().Msgf("Running 'patch -p 1 -d %s -i %s'", source, patchFilename)
 	// Pass paths as arguments rather than through a shell, so paths with spaces
 	// or shell characters can't break out of the command.
-	out, err := exec.Command("patch", "-p", "1", "-d", source, "-i", patchFilename).CombinedOutput() //nolint:gosec,noctx // fixed binary, no shell; paths come from the user's own flags
+	out, err := exec.CommandContext(ctx, "patch", "-p", "1", "-d", source, "-i", patchFilename).CombinedOutput() //nolint:gosec // fixed binary, no shell; paths come from the user's own flags
 
 	if err != nil {
 		log.Error().Err(err).Bytes("out", out).Msg("Failed patching OpenVPN source code! " + errorSuffix)
@@ -221,9 +222,9 @@ func patchOpenVPN(source, patchFilename string) error {
 	return nil
 }
 
-func compileOpenVPN(source, outputDir string) error {
+func compileOpenVPN(ctx context.Context, source, outputDir string) error {
 	log.Debug().Strs("args", OpenVPNConfigureOptions).Msg("running configure...")
-	configureCmd := exec.Command("./configure", OpenVPNConfigureOptions...)
+	configureCmd := exec.CommandContext(ctx, "./configure", OpenVPNConfigureOptions...)
 	configureCmd.Stdout = os.Stdout
 	configureCmd.Stderr = os.Stderr
 	configureCmd.Stdin = os.Stdin
@@ -243,7 +244,7 @@ func compileOpenVPN(source, outputDir string) error {
 	}
 
 	log.Debug().Msg("running make...")
-	makeCmd := exec.Command("make")
+	makeCmd := exec.CommandContext(ctx, "make")
 	makeCmd.Stdout = os.Stdout
 	makeCmd.Stderr = os.Stderr
 	makeCmd.Stdin = os.Stdin

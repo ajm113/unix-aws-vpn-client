@@ -1,13 +1,20 @@
 version: "2"
 
 # Default linters (errcheck, govet, ineffassign, staticcheck, unused) plus
-# security-focused ones. CI runs with only-new-issues, so existing findings
-# don't fail builds; run `golangci-lint run` locally to see the full backlog.
+# security-focused ones. CI fails on any finding. When a gosec warning is a
+# deliberate design choice (e.g. running the user's configured openvpn binary),
+# silence it inline with `//nolint:<linter> // <reason>`; nolintlint below
+# rejects bare nolint comments without a reason.
 linters:
   enable:
     - gosec # security: command injection, file inclusion, weak perms, etc.
     - bodyclose # unclosed HTTP response bodies
-    - noctx # HTTP requests without a context/timeout
+    - noctx # HTTP requests and subprocesses without a context
+    - nolintlint # every //nolint must name the linter and give a reason
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
   exclusions:
     rules:
       # Tests deliberately use temp files, loose permissions and subprocesses.
