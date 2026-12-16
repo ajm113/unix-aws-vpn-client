@@ -1,0 +1,10 @@
+version: "2"
+
+# Default linters (errcheck, govet, ineffassign, staticcheck, unused) plus
+# security-focused ones. CI runs with only-new-issues, so existing findings
+# don't fail builds; run `golangci-lint run` locally to see the full backlog.
+linters:
+  enable:
+    - gosec # security: command injection, file inclusion, weak perms, etc.
+    - bodyclose # unclosed HTTP response bodies
+    - noctx # HTTP requests without a context/timeout
