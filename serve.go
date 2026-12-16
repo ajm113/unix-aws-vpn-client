@@ -193,15 +193,25 @@ func startOpenVPNConnection(ctx context.Context, handle *serveHandle) {
 		log.Fatal().Err(err).Msg("Failed saving auth config for OpenVPN tunnel! " + errorSuffix)
 	}
 
-	baseCommand := exec.CommandContext(ctx, //nolint:gosec // running the configured openvpn binary is the point
-		handle.Config.Vpn.OpenVPN,
+	args := []string{
 		"--verb", "3",
 		"--config", handle.OpenVPNConnectionConfig.Filename,
 		"--proto", handle.OpenVPNConnectionConfig.Protocol,
 		"--remote", handle.ServiceIPv4, strconv.FormatInt(int64(handle.OpenVPNConnectionConfig.Port), 10),
 		"--script-security", "2",
 		"--auth-user-pass", tmpAuthConifg,
-	)
+	}
+
+	dnsScript, err := writeDNSScript(handle.Config, handle.TempDir)
+	if err != nil {
+		log.Warn().Err(err).Msg("Not applying VPN DNS servers; private hostnames may not resolve.")
+	} else if dnsScript != "" {
+		defer func() { _ = os.Remove(dnsScript) }()
+		log.Debug().Str("script", dnsScript).Msg("Applying VPN DNS servers via systemd-resolved")
+		args = append(args, "--up", dnsScript)
+	}
+
+	baseCommand := exec.CommandContext(ctx, handle.Config.Vpn.OpenVPN, args...) //nolint:gosec // running the configured openvpn binary is the point
 
 	// If the user didn't provide a shell or we are already running as root.
 	// Non special hacks are needed to to run this step.

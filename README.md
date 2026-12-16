@@ -37,8 +37,20 @@ vpn:
     - "-c"
 server:
   addr: "127.0.0.1:35001"              # SAML Server listen address after auth redirect. (default is fine for most setups)
+dns:
+  disabled: false                       # Skip applying DNS servers pushed by the VPN.
+  domains:                              # Domains to resolve through the VPN. Default "~." sends all queries, like the native client.
+    - "~."                              # e.g. "~example.internal" to only route that zone.
 
 ```
+
+#### DNS
+
+AWS Client VPN pushes DNS servers (usually your VPC resolver) to the client. Stock OpenVPN ignores them, so hostnames in
+Route 53 private hosted zones won't resolve (or resolve to public IPs). This client applies them to `systemd-resolved` with
+`resolvectl` when the tunnel comes up; `systemd-resolved` drops them on its own when the tunnel goes down. If you use the
+non-root setup below, `resolvectl` runs as your user and asks for your password once per call (2-3 prompts per connect)
+unless you install the polkit rule described there. Or set `dns.disabled: true` to skip DNS entirely.
 
 #### How to Run OpenVPN as Non-Root (optional, but prefered!)
 
@@ -63,6 +75,15 @@ vpn:
 ```
 
 Now you can run `unix-aws-vpn-client start` without ever needing to sudo login into the patched openvpn executable!
+
+To also skip the password prompts when the VPN's DNS settings are applied, install the included polkit rule. It lets your
+user set DNS servers, domains and the default route on network links through `systemd-resolved`, without a password:
+
+```sh
+sed "s/youruser/$USER/" scripts/50-aws-vpn-client-dns.rules | sudo tee /etc/polkit-1/rules.d/50-aws-vpn-client-dns.rules > /dev/null
+```
+
+polkit picks the rule up right away; no restart is needed.
 
 ### Running Tunnel
 
