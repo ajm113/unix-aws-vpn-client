@@ -1,0 +1,15 @@
+// Lets the VPN's DNS script set DNS through systemd-resolved without a
+// password prompt when OpenVPN runs as a regular user (see README, non-root setup).
+//
+// Install with your username filled in:
+//   sed "s/youruser/$USER/" scripts/50-aws-vpn-client-dns.rules | sudo tee /etc/polkit-1/rules.d/50-aws-vpn-client-dns.rules > /dev/null
+polkit.addRule(function (action, subject) {
+    var allowed = [
+        "org.freedesktop.resolve1.set-dns-servers",
+        "org.freedesktop.resolve1.set-domains",
+        "org.freedesktop.resolve1.set-default-route"
+    ];
+    if (allowed.indexOf(action.id) >= 0 && subject.user == "youruser") {
+        return polkit.Result.YES;
+    }
+});
