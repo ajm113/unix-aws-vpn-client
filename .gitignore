@@ -5,3 +5,5 @@ unix-aws-vpn-client
 *.ovpn
 *.yml
 *.openvpn
+!.github/workflows/*.yml
+!.golangci.yml
