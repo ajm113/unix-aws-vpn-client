@@ -86,15 +86,17 @@ func writeDNSScript(c *config, outDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
 
-	if _, err = fmt.Fprintf(f, resolvedScriptTemplate, strings.Join(domains, " ")); err != nil {
-		os.Remove(f.Name())
-		return "", err
+	_, err = fmt.Fprintf(f, resolvedScriptTemplate, strings.Join(domains, " "))
+	if err == nil {
+		err = f.Chmod(0700)
 	}
-
-	if err = f.Chmod(0700); err != nil {
-		os.Remove(f.Name())
+	// A failed Close can mean a truncated script; don't hand that to OpenVPN.
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
 		return "", err
 	}
 

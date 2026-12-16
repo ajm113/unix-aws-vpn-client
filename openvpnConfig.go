@@ -20,13 +20,16 @@ type (
 )
 
 func parseAndFormatOpenVPNConfig(inFilename, outDir string) (config *openVPNConfig, err error) {
-	fileBytes, err := os.ReadFile(inFilename)
+	fileBytes, err := os.ReadFile(inFilename) //nolint:gosec // the .ovpn file the user passed with -c
 
 	if err != nil {
 		return
 	}
 
 	config, err = parseOpenVPNConfig(fileBytes)
+	if err != nil {
+		return
+	}
 
 	if outDir != "" {
 		config.Formatted = true
@@ -54,7 +57,7 @@ func parseOpenVPNConfig(fileBytes []byte) (config *openVPNConfig, err error) {
 			continue
 		}
 
-		if strings.HasPrefix("#", tokens[0]) || strings.HasPrefix(";", tokens[0]) {
+		if strings.HasPrefix(tokens[0], "#") || strings.HasPrefix(tokens[0], ";") {
 			continue
 		}
 
@@ -95,14 +98,17 @@ func formatAndSaveOpenVPNConfig(fileBytes []byte, outDir string, config *openVPN
 	}
 
 	f, err := os.CreateTemp(outDir, "*.openvpn")
-
-	config.Filename = f.Name()
-
 	if err != nil {
 		return
 	}
 
-	defer f.Close()
+	config.Filename = f.Name()
+
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 
 	for _, line := range sliceData {
 		line = strings.TrimSpace(line)
@@ -132,10 +138,18 @@ func saveOpenVPNAuthConfig(outDir, password string) (filename string, err error)
 	if err != nil {
 		return
 	}
-	defer authFile.Close()
 
 	filename = authFile.Name()
-	authFile.WriteString("N/A\n" + password + "\n")
+	_, err = authFile.WriteString("N/A\n" + password + "\n")
+	if closeErr := authFile.Close(); err == nil {
+		err = closeErr
+	}
+
+	// Don't hand OpenVPN (or leave behind) a partial credentials file.
+	if err != nil {
+		_ = os.Remove(filename)
+		filename = ""
+	}
 
 	return
 }

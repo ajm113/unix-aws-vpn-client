@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
+	"time"
 
 	"embed"
 
@@ -39,7 +42,7 @@ func serveAction(c *cli.Context) error {
 	tmpOpenVPNConfigDir := c.String("configTmpDir")
 	awsClientConfigFilename, err := searchConfigFilename()
 
-	if errors.Is(os.ErrNotExist, err) {
+	if errors.Is(err, os.ErrNotExist) {
 		log.Fatal().Msg("failed loading " + appName + " config from working directory and user config folder! " + errorSuffix)
 	} else if err != nil {
 		log.Fatal().Err(err).Msg("unexpected error loading " + appName + " config! " + errorSuffix)
@@ -79,19 +82,19 @@ func serveAction(c *cli.Context) error {
 	handle := &serveHandle{
 		Config:                  awsclientConfig,
 		OpenVPNConnectionConfig: connectionConfig,
-		SAMLResponse:            make(chan string),
+		SAMLResponse:            make(chan string, 1),
 		TempDir:                 tmpOpenVPNConfigDir,
 	}
 
 	log.Info().Msgf("Starting HTTP server at: %s", handle.Config.Server.Addr)
 	go startSAMLServer(handle)
 
-	startOpenVPNConnection(handle)
+	startOpenVPNConnection(c.Context, handle)
 
 	return nil
 }
 
-func startOpenVPNConnection(handle *serveHandle) {
+func startOpenVPNConnection(ctx context.Context, handle *serveHandle) {
 	connectionHostnameToken, err := generateRandomToken(12)
 
 	if err != nil {
@@ -121,7 +124,8 @@ func startOpenVPNConnection(handle *serveHandle) {
 		Str("remote", handle.ServiceIPv4).
 		Msg("Fetching redirect URL from service...")
 
-	command := exec.Command(
+	// The openvpn binary path comes from the user's own config file.
+	command := exec.CommandContext(ctx, //nolint:gosec // running the configured openvpn binary is the point
 		handle.Config.Vpn.OpenVPN,
 		"--verb", "3",
 		"--config", handle.OpenVPNConnectionConfig.Filename,
@@ -156,7 +160,11 @@ func startOpenVPNConnection(handle *serveHandle) {
 
 	log.Info().Msgf("open to authenticate into OpenVPN tunnel: %s", authUrl)
 
-	if handle.Config.Browser {
+	if handle.Config.Browser && !strings.HasPrefix(authUrl, "https://") {
+		// The URL comes from the VPN server's response; don't hand anything but
+		// an https link to xdg-open/open.
+		log.Warn().Msg("Not opening the browser for a non-https URL. Please use the provided link in the output")
+	} else if handle.Config.Browser {
 		errOpenDefaultBrowser := openDefaultBrowser(handle.Config.Vpn.User, authUrl)
 
 		if errOpenDefaultBrowser != nil {
@@ -177,7 +185,8 @@ func startOpenVPNConnection(handle *serveHandle) {
 	}
 
 	escapedSAMLResponse := url.QueryEscape(SAMLResponse)
-	log.Debug().Str("SAMLResponse", escapedSAMLResponse).Msgf("writing temp openvpn auth file")
+	// The SAML response is a bearer credential, so keep it out of the logs.
+	log.Debug().Int("SAMLResponseLen", len(escapedSAMLResponse)).Msgf("writing temp openvpn auth file")
 	tmpAuthConifg, err = saveOpenVPNAuthConfig(handle.TempDir, "CRV1::"+SID+"::"+escapedSAMLResponse)
 
 	if err != nil {
@@ -197,12 +206,12 @@ func startOpenVPNConnection(handle *serveHandle) {
 	if err != nil {
 		log.Warn().Err(err).Msg("Not applying VPN DNS servers; private hostnames may not resolve.")
 	} else if dnsScript != "" {
-		defer os.Remove(dnsScript)
+		defer func() { _ = os.Remove(dnsScript) }()
 		log.Debug().Str("script", dnsScript).Msg("Applying VPN DNS servers via systemd-resolved")
 		args = append(args, "--up", dnsScript)
 	}
 
-	baseCommand := exec.Command(handle.Config.Vpn.OpenVPN, args...)
+	baseCommand := exec.CommandContext(ctx, handle.Config.Vpn.OpenVPN, args...) //nolint:gosec // running the configured openvpn binary is the point
 
 	// If the user didn't provide a shell or we are already running as root.
 	// Non special hacks are needed to to run this step.
@@ -215,12 +224,19 @@ func startOpenVPNConnection(handle *serveHandle) {
 		log.Debug().Str("command", baseCommand.String()).Msg("Executing OpenVPN tunnel.")
 
 		err = baseCommand.Start()
-		baseCommand.Wait()
+		if err == nil {
+			err = baseCommand.Wait()
+		}
 	} else {
 
-		args := append(handle.Config.Vpn.ShellArgs, handle.Config.Vpn.Sudo+" "+baseCommand.String())
+		// Quote every argument: the line is run by a shell (as root via sudo),
+		// and paths or values from the .ovpn file must not be able to inject
+		// shell syntax. baseCommand.String() does no quoting at all.
+		args := append(handle.Config.Vpn.ShellArgs, handle.Config.Vpn.Sudo+" "+shellJoin(baseCommand.Args))
 
-		shellCommand := exec.Command(
+		// Shell, ShellArgs and Sudo come from the user's own config file; the
+		// OpenVPN arguments are quoted above.
+		shellCommand := exec.CommandContext(ctx, //nolint:gosec // running the configured shell is the point
 			handle.Config.Vpn.Shell,
 			args...,
 		)
@@ -233,18 +249,43 @@ func startOpenVPNConnection(handle *serveHandle) {
 		log.Debug().Str("command", shellCommand.String()).Msg("Executing OpenVPN tunnel in shell.")
 
 		err = shellCommand.Start()
+		if err == nil {
+			err = shellCommand.Wait()
+		}
+	}
 
-		shellCommand.Wait()
+	// This auth file holds the SAML response; don't leave it in the temp dir.
+	if removeErr := os.Remove(tmpAuthConifg); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		log.Warn().Str("openvpnAuthConfig", tmpAuthConifg).Err(removeErr).Msg("Failed deleting tmp openvpn auth config! " + errorSuffix)
 	}
 
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed starting OpenVPN tunnel! " + errorSuffix)
+		log.Fatal().Err(err).Msg("OpenVPN tunnel failed to start or exited with an error! " + errorSuffix)
 	}
 }
 
+// maxSAMLRequestSize caps the SAML POST body. Real responses are tens of KB
+// (the patched OpenVPN accepts at most 128 KB).
+const maxSAMLRequestSize = 1 << 20
+
 func startSAMLServer(handle *serveHandle) {
-	http.HandleFunc("/", SAMLServer(handle))
-	http.ListenAndServe(handle.Config.Server.Addr, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", SAMLServer(handle))
+
+	srv := &http.Server{
+		Addr:              handle.Config.Server.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	// Without this, a port that is already in use would leave the user waiting
+	// forever for a SAML response that can never arrive.
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatal().Err(err).Str("addr", handle.Config.Server.Addr).Msg("SAML server failed! " + errorSuffix)
+	}
 }
 
 func writeEmbededHtmlFile(file embed.FS, filePath string, w http.ResponseWriter) {
@@ -255,7 +296,9 @@ func writeEmbededHtmlFile(file embed.FS, filePath string, w http.ResponseWriter)
 		return
 	}
 
-	w.Write(content)
+	if _, err := w.Write(content); err != nil {
+		log.Debug().Err(err).Msg("failed writing HTML response")
+	}
 }
 
 func SAMLServer(handle *serveHandle) func(http.ResponseWriter, *http.Request) {
@@ -264,6 +307,7 @@ func SAMLServer(handle *serveHandle) func(http.ResponseWriter, *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		switch r.Method {
 		case "POST":
+			r.Body = http.MaxBytesReader(w, r.Body, maxSAMLRequestSize)
 			if err := r.ParseForm(); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				writeEmbededHtmlFile(errorHtmlFile, "html/error.html", w)
@@ -279,7 +323,13 @@ func SAMLServer(handle *serveHandle) func(http.ResponseWriter, *http.Request) {
 				return
 			}
 
-			handle.SAMLResponse <- SAMLResponse
+			// Only the first response is used. Don't block on later posts (a
+			// refresh or resubmit), which would hang the handler forever.
+			select {
+			case handle.SAMLResponse <- SAMLResponse:
+			default:
+				log.Warn().Msg("Ignoring extra SAML response; one was already received")
+			}
 			writeEmbededHtmlFile(welcomeHtmlFile, "html/index.html", w)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)

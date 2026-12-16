@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -14,27 +15,51 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
-func copyFile(source, dest string) error {
-	srcFile, err := os.Open(source)
+// copyFile copies source to dest and sets dest's permissions to perm.
+func copyFile(source, dest string, perm os.FileMode) error {
+	srcFile, err := os.Open(source) //nolint:gosec // source is the binary we just built
 	if err != nil {
 		return err
 	}
-	defer srcFile.Close()
+	defer func() { _ = srcFile.Close() }()
 
-	destFile, err := os.Create(dest) // creates if file doesn't exist
-	if err != nil {
-		return err
-	}
-	defer destFile.Close()
-
-	_, err = io.Copy(destFile, srcFile) // check first var for number of bytes copied
+	destFile, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm) //nolint:gosec // dest is the user-chosen output path
 	if err != nil {
 		return err
 	}
 
-	return destFile.Sync()
+	_, err = io.Copy(destFile, srcFile)
+
+	// OpenFile only applies perm to new files; also fix an existing file so it
+	// is never left group/world-writable.
+	if err == nil {
+		err = destFile.Chmod(perm)
+	}
+	if err == nil {
+		err = destFile.Sync()
+	}
+	if closeErr := destFile.Close(); err == nil {
+		err = closeErr
+	}
+
+	return err
+}
+
+// shellQuote quotes s for a POSIX shell so it is passed as a single literal word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellJoin quotes each argument and joins them into one shell command line.
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
 }
 
 func isRoot() bool {
@@ -55,11 +80,8 @@ func openDefaultBrowser(defaultUser, url string) (err error) {
 }
 
 func commandExists(command string) bool {
-	cmd := exec.Command("/bin/sh", "-c", "command -v "+command)
-	if err := cmd.Run(); err != nil {
-		return false
-	}
-	return true
+	_, err := exec.LookPath(command)
+	return err == nil
 }
 
 func fileExists(filename string) bool {
@@ -110,19 +132,21 @@ func searchConfigFilename() (string, error) {
 	return "", os.ErrNotExist
 }
 
-func lookupIP(hostname string) (ip string, err error) {
-	ips, err := net.LookupIP(hostname)
+// lookupIP resolves hostname to its first IPv4 address. The result is used as
+// an IPv4 --remote, so IPv6 answers are skipped.
+func lookupIP(hostname string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 
-	if err != nil || len(ips) == 0 {
-		return
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", hostname)
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no IPv4 address found for %s", hostname)
 	}
 
-	for _, ipv4 := range ips {
-		ip = ipv4.String()
-		break
-	}
-
-	return
+	return ips[0].String(), nil
 }
 
 func generateRandomToken(length int) (string, error) {
@@ -158,8 +182,9 @@ func extractSIDFromOpenVPN(output string) (SID string, err error) {
 func commandAndStartAsNonRoot(defaultUser string, command string, args ...string) error {
 
 	// If we aren't running as root. We just run exec.Command normally.
+	// command is a fixed opener (xdg-open/open) and args an https URL.
 	if !isRoot() {
-		return exec.Command(command, args...).Start()
+		return exec.Command(command, args...).Start() //nolint:gosec,noctx // fixed opener; the child must outlive this call
 	}
 
 	userName := os.Getenv("SUDO_USER")
@@ -173,18 +198,19 @@ func commandAndStartAsNonRoot(defaultUser string, command string, args ...string
 		return fmt.Errorf("failed to lookup user: %w", err)
 	}
 
-	// Parse the UID and GID of the non-root user
-	uid, err := strconv.Atoi(nonRootUser.Uid)
+	// Parse the UID and GID of the non-root user. ParseUint with bitSize 32
+	// rejects values that would overflow uint32, so the casts below are exact.
+	uid, err := strconv.ParseUint(nonRootUser.Uid, 10, 32)
 	if err != nil {
 		return fmt.Errorf("failed to parse UID: %w", err)
 	}
-	gid, err := strconv.Atoi(nonRootUser.Gid)
+	gid, err := strconv.ParseUint(nonRootUser.Gid, 10, 32)
 	if err != nil {
 		return fmt.Errorf("failed to parse GID: %w", err)
 	}
 
 	// Prepare the command to execute
-	cmd := exec.Command(command, args...)
+	cmd := exec.Command(command, args...) //nolint:gosec,noctx // fixed opener; the child must outlive this call
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{
 			Uid: uint32(uid),
